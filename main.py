@@ -1,11 +1,15 @@
+import argparse
 import os
 import re
+import shutil
+import sys
 import time
 from google.cloud import storage
 
 from google import genai
 from google.genai import types
 from google.genai.types import HttpOptions
+import subprocess
 
 # ---------------- 설정 부분 ----------------
 # 1. Google Cloud Gen AI 초기화
@@ -30,7 +34,8 @@ except Exception as e:
 BUCKET_NAME = "books-9c2c1ad1"
 #SOURCE_PREFIX = "adorno/"
 #SOURCE_PREFIX = "product_management/"
-SOURCE_PREFIX = "dc4/"
+#SOURCE_PREFIX = "dc4/"
+SOURCE_PREFIX = "caphi/"
 FILE_PATTERN = r"\.pdf$"
 
 # 3. 로컬 저장 경로
@@ -101,7 +106,110 @@ def process_pdf_with_gemini(blob, local_save_path):
     except Exception as e:
         print(f"❌ Error processing {blob.name}: {e}")
 
+def split_pdf_by_chapter(pdf_path, output_dir, first_chapter=1, last_chapter=13):
+    """
+    Split a PDF into per-chapter PDFs using level-1 bookmarks.
+    Keeps chapters in [first_chapter, last_chapter] and excludes front/back matter.
+    Requires `pdftk` available on PATH.
+    """
+    if shutil.which("pdftk") is None:
+        print("❌ pdftk not found. Please install pdftk and try again.")
+        print("   macOS (brew): brew install pdftk-java")
+        sys.exit(1)
+
+    output_dir = os.path.abspath(output_dir)
+    os.makedirs(output_dir, exist_ok=True)
+
+    dump = subprocess.check_output(["pdftk", pdf_path, "dump_data"]).decode("utf-8", "ignore")
+
+    entries = []
+    cur_title = None
+    cur_level = None
+    for line in dump.splitlines():
+        if line.startswith("BookmarkTitle: "):
+            cur_title = line.split(": ", 1)[1]
+        elif line.startswith("BookmarkLevel: "):
+            cur_level = int(line.split(": ", 1)[1])
+        elif line.startswith("BookmarkPageNumber: "):
+            page = int(line.split(": ", 1)[1])
+            if cur_title is not None:
+                entries.append((cur_level, cur_title, page))
+            cur_title = None
+            cur_level = None
+
+    # Chapter start pages from level-1 bookmarks
+    def parse_chapter(title):
+        patterns = [
+            r"^Chapter\s+(\d+)\.\s*(.*)",
+            r"^(\d+)\s*[\.\-:]\s*(.*)",
+            r"^(\d+)\s+(.*)",
+            r"^(\d+)(\D.*)",
+            r"^(\d+)$",
+        ]
+        for pattern in patterns:
+            m = re.match(pattern, title)
+            if m:
+                num = int(m.group(1))
+                chapter_title = m.group(2).strip() if m.lastindex and m.lastindex >= 2 else ""
+                if chapter_title:
+                    return num, chapter_title
+                return num, None
+        return None
+
+    chapters = []
+    level1_entries = [(title, page) for level, title, page in entries if level == 1]
+    i = 0
+    while i < len(level1_entries):
+        title, page = level1_entries[i]
+        parsed = parse_chapter(title)
+        if parsed:
+            num, chapter_title = parsed
+            if chapter_title is None:
+                if i + 1 < len(level1_entries):
+                    next_title, next_page = level1_entries[i + 1]
+                    if next_page == page:
+                        chapter_title = next_title.strip()
+                        i += 1
+            if chapter_title:
+                print(title)
+                chapters.append((num, chapter_title, page))
+        i += 1
+
+    # Determine the end page by the next level-1 bookmark
+    level1_sorted = sorted(level1_entries, key=lambda x: x[1])
+    next_page = {page: None for _, page in level1_sorted}
+    for i, (_, page) in enumerate(level1_sorted):
+        if i + 1 < len(level1_sorted):
+            next_page[page] = level1_sorted[i + 1][1]
+
+    for num, title, start in chapters:
+        if not (first_chapter <= num <= last_chapter):
+            continue
+        end = next_page.get(start)
+        if end is None:
+            continue
+        end_page = end - 1
+        out_path = os.path.join(output_dir, f"chapter_{num:02d}.pdf")
+        subprocess.check_call(["pdftk", pdf_path, "cat", f"{start}-{end_page}", "output", out_path])
+        print(f"✅ Saved {out_path} ({start}-{end_page})")
+
 def main():
+    parser = argparse.ArgumentParser(description="Extract chapter PDFs or process PDFs with Gemini.")
+    parser.add_argument("--split-pdf", help="Path to a PDF to split into chapters.")
+    parser.add_argument("--output-dir", default="dbre/chapters", help="Output directory for chapter PDFs.")
+    parser.add_argument("--first-chapter", type=int, default=1, help="First chapter number to extract.")
+    parser.add_argument("--last-chapter", type=int, default=13, help="Last chapter number to extract.")
+    args = parser.parse_args()
+
+    if args.split_pdf:
+        split_pdf_by_chapter(
+            pdf_path=args.split_pdf,
+            output_dir=args.output_dir,
+            first_chapter=args.first_chapter,
+            last_chapter=args.last_chapter,
+        )
+        return
+
     if not os.path.exists(LOCAL_SAVE_DIR):
         os.makedirs(LOCAL_SAVE_DIR)
 
